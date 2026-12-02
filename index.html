@@ -22,6 +22,7 @@
     --accent: #2343c9;
     --on-accent: #ffffff;
     --danger: #ab2a1f;
+    --good: #1c7a4a;
     --display: Bahnschrift, "DIN Alternate", "Roboto Condensed", "Arial Narrow", system-ui, sans-serif;
     --body: "Segoe UI", system-ui, -apple-system, sans-serif;
   }
@@ -35,6 +36,7 @@
       --accent: #9db0ff;
       --on-accent: #10183c;
       --danger: #ff9d92;
+      --good: #6fd3a0;
     }
   }
   * { box-sizing: border-box; }
@@ -69,6 +71,15 @@
   .card .field { width: 100%; background: var(--bg); }
   .row { display: flex; gap: 8px; }
   .row > .field { flex: 1; min-width: 0; }
+  .goal { margin-bottom: 14px; }
+  .goal-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 15px; font-variant-numeric: tabular-nums; }
+  .goal-line .link { font-size: 14px; padding-inline: 0; white-space: nowrap; }
+  .bar { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
+  .bar > div { height: 100%; width: 0; border-radius: 4px; background: var(--accent); transition: width .25s; }
+  .met .bar > div { background: var(--good); }
+  .met .goal-text { color: var(--good); font-weight: 600; }
+  .goal-form .row { margin-bottom: 8px; }
+  @media (prefers-reduced-motion: reduce) { .bar > div { transition: none; } }
   .add-variant { margin-top: 8px; }
   .remove-variant { padding-left: 0; font-size: 14px; }
 
@@ -150,6 +161,27 @@
 <template id="card-template">
   <section class="card">
     <div class="card-head"><h2></h2><span class="total"></span></div>
+    <div class="goal">
+      <div class="goal-view">
+        <div class="goal-line"><span class="goal-text"></span><button class="link goal-edit" type="button"></button></div>
+        <div class="bar" aria-hidden="true"><div></div></div>
+      </div>
+      <form class="goal-form" novalidate hidden>
+        <label class="goal-label">Goal in reps</label>
+        <div class="row">
+          <input class="field goal-reps" type="number" inputmode="numeric" min="1" max="99999" step="1">
+          <select class="field goal-period">
+            <option value="day">per day</option>
+            <option value="week">per week</option>
+          </select>
+        </div>
+        <div class="row">
+          <button class="btn primary">Save</button>
+          <button class="btn goal-cancel" type="button">Cancel</button>
+          <button class="link danger goal-remove" type="button">Remove</button>
+        </div>
+      </form>
+    </div>
     <label class="variant-label">Variant</label>
     <select class="field variant"></select>
     <form class="row add-variant" hidden>
@@ -182,11 +214,13 @@ const EXERCISES = [
 const KEY = 'rep-log';
 const ADD = '__add__';
 const MAX_REPS = 9999;
+const MAX_GOAL = 99999;
 const $ = id => document.getElementById(id);
 
 // ---------- Data ----------
-const blank = () => ({ version: 1, sets: [], selected: {}, custom: {} });
+const blank = () => ({ version: 1, sets: [], selected: {}, custom: {}, goals: {} });
 const validReps = n => Number.isInteger(n) && n >= 1 && n <= MAX_REPS;
+const validGoal = g => !!g && Number.isInteger(g.reps) && g.reps >= 1 && g.reps <= MAX_GOAL && ['day', 'week'].includes(g.period);
 const validDate = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && iso(parse(s)) === s;
 
 function clean(raw) {
@@ -197,6 +231,8 @@ function clean(raw) {
   for (const e of EXERCISES) {
     const list = raw.custom?.[e.id];
     out.custom[e.id] = Array.isArray(list) ? list.filter(v => typeof v === 'string' && v.trim()) : [];
+    const goal = raw.goals?.[e.id];
+    if (validGoal(goal)) out.goals[e.id] = { reps: goal.reps, period: goal.period };
     const picked = raw.selected?.[e.id];
     out.selected[e.id] = [...e.variants, ...out.custom[e.id]].includes(picked) ? picked : e.variants[0];
   }
@@ -226,6 +262,8 @@ function iso(d) {
 }
 function parse(s) { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); }
 function shift(s, days) { const d = parse(s); d.setDate(d.getDate() + days); return iso(d); }
+// Weeks run Monday to Sunday.
+function weekStart(s) { return shift(s, -((parse(s).getDay() + 6) % 7)); }
 function pretty(s) {
   const d = parse(s);
   const opts = { weekday: 'short', month: 'short', day: 'numeric' };
@@ -269,6 +307,8 @@ function buildCard(e) {
   const q = s => root.querySelector(s);
   const c = cards[e.id] = {
     total: q('.total'), variant: q('.variant'), addForm: q('.add-variant'), newName: q('.new-name'),
+    goal: q('.goal'), goalView: q('.goal-view'), goalText: q('.goal-text'), goalEdit: q('.goal-edit'), bar: q('.bar'),
+    goalForm: q('.goal-form'), goalReps: q('.goal-reps'), goalPeriod: q('.goal-period'), goalRemove: q('.goal-remove'),
     remove: q('.remove-variant'), reps: q('.reps'), empty: q('.empty'), sets: q('.sets'),
   };
   q('h2').textContent = e.name;
@@ -308,6 +348,45 @@ function buildCard(e) {
       if (!state.custom[e.id].includes(name)) state.custom[e.id].push(name);
       selectVariant(e, name);
     });
+  };
+
+  c.goalReps.id = `goal-${e.id}`;
+  q('.goal-label').htmlFor = c.goalReps.id;
+  c.goalPeriod.setAttribute('aria-label', `${e.name} goal period`);
+  const closeGoal = () => {
+    c.goalForm.hidden = true;
+    render();
+    c.goalEdit.focus();
+  };
+  c.goalEdit.onclick = () => {
+    const goal = state.goals[e.id];
+    c.goalReps.value = goal ? goal.reps : '';
+    c.goalPeriod.value = goal ? goal.period : 'day';
+    c.goalRemove.hidden = !goal;
+    c.goalForm.hidden = false;
+    render();
+    c.goalReps.focus();
+  };
+  q('.goal-cancel').onclick = closeGoal;
+  c.goalForm.onkeydown = ev => { if (ev.key === 'Escape') closeGoal(); };
+  c.goalForm.onsubmit = ev => {
+    ev.preventDefault();
+    const goal = { reps: Number(c.goalReps.value), period: c.goalPeriod.value };
+    if (!validGoal(goal)) {
+      toast(`Enter a whole number of reps from 1 to ${MAX_GOAL}.`);
+      c.goalReps.focus();
+      return;
+    }
+    state.goals[e.id] = goal;
+    save();
+    closeGoal();
+  };
+  c.goalRemove.onclick = () => {
+    const goal = state.goals[e.id];
+    delete state.goals[e.id];
+    save();
+    closeGoal();
+    toast(`Removed the ${e.name} goal.`, () => { state.goals[e.id] ??= goal; save(); render(); });
   };
 
   const step = by => {
@@ -350,7 +429,32 @@ function fillOptions(select, names, value) {
   select.value = value;
 }
 
+function renderGoal(e) {
+  const c = cards[e.id];
+  const goal = state.goals[e.id];
+  c.goalView.hidden = !c.goalForm.hidden;
+  c.bar.hidden = !goal;
+  c.goalEdit.textContent = goal ? 'Edit goal' : 'Set a goal';
+  c.goalEdit.setAttribute('aria-label', `${goal ? 'Edit' : 'Set'} ${e.name} goal`);
+  if (!goal) {
+    c.goalText.textContent = 'No goal';
+    c.goal.classList.remove('met');
+    return;
+  }
+  const weekly = goal.period === 'week';
+  const from = weekly ? weekStart(day) : day;
+  const to = weekly ? shift(from, 6) : day;
+  const done = sum(state.sets.filter(s => s.exercise === e.id && s.date >= from && s.date <= to));
+  const current = today >= from && today <= to;
+  const when = weekly ? (current ? 'this week' : 'that week') : (current ? 'today' : 'that day');
+  const met = done >= goal.reps;
+  c.goal.classList.toggle('met', met);
+  c.goalText.textContent = `${met ? '✓ ' : ''}${done} of ${goal.reps} ${when}`;
+  c.bar.firstElementChild.style.width = `${Math.min(100, done / goal.reps * 100)}%`;
+}
+
 function renderCard(e) {
+  renderGoal(e);
   const c = cards[e.id];
   const sets = state.sets.filter(s => s.date === day && s.exercise === e.id);
   c.total.textContent = sets.length ? `${plural(sets.length, 'set')}, ${plural(sum(sets), 'rep')}` : '';
@@ -517,6 +621,7 @@ $('file').onchange = async () => {
     const added = incoming.sets.filter(s => !known.has(s.id));
     state.sets.push(...added);
     for (const e of EXERCISES) {
+      if (incoming.goals[e.id]) state.goals[e.id] ??= incoming.goals[e.id];
       state.custom[e.id] = [...new Set([...state.custom[e.id], ...incoming.custom[e.id]])];
     }
     const saved = save();
